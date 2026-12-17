@@ -101,7 +101,7 @@ function parseCookies(req) {
   }
   return out;
 }
-function isAuthed(req) { return !!verify(parseCookies(req).g053); }
+function isAuthed(req) { const h=req.headers.authorization||''; const t=h.startsWith('Bearer ')?h.slice(7):parseCookies(req).g053; return !!verify(t); }
 
 /* ---------- helpers HTTP ---------- */
 function sendJson(res, status, obj) {
@@ -569,7 +569,7 @@ const server = http.createServer(async (req, res) => {
         `g053=${token}; HttpOnly; Path=/; Max-Age=${30 * 86400}; SameSite=Lax` +
         (req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''));
       audit('login', '');
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true, token });
     }
     if (p === '/api/logout' && req.method === 'POST') {
       res.setHeader('Set-Cookie', 'g053=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax');
