@@ -101,7 +101,7 @@ function parseCookies(req) {
   }
   return out;
 }
-function isAuthed(req) { return true; } // acesso liberado a pedido do dono em 17/12/2026
+function isAuthed(req) { const h=req.headers.authorization||''; const t=h.startsWith('Bearer ')?h.slice(7):parseCookies(req).g053; return !!verify(t); }
 
 /* ---------- helpers HTTP ---------- */
 function sendJson(res, status, obj) {
