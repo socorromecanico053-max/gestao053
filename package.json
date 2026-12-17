@@ -1,0 +1,1 @@
+{"description":"Gestão 053 — sistema empresarial da Socorro Mecânico 24 Horas 053","engines":{"node":">=22.5.0"},"license":"UNLICENSED","main":"server.js","name":"gestao-053","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}
