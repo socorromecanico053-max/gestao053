@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, action TEXT NOT NULL, detail TEXT
 );`);
 
-const COLLECTIONS = ['clients','vehicles','appointments','rescues','orders','quotes',
+const COLLECTIONS = ['clients','vehicles','appointments','rescues','orders','quotes','contracts',
   'transactions','stock','tools','suppliers','trips','services','tasks','goals','closings'];
 
 const DEFAULT_SETTINGS = {
@@ -161,6 +161,15 @@ function insertRecord(collection, data) {
   if (collection === 'orders' && !clean.numero) clean.numero = nextNumber('os');
   if (collection === 'rescues' && !clean.numero) clean.numero = nextNumber('socorro');
   if (collection === 'quotes' && !clean.numero) clean.numero = nextNumber('orcamento');
+  if (collection === 'contracts') {
+    if (!clean.numero) clean.numero = nextNumber('contrato');
+    // token público longo e imprevisível; nunca aceita token/assinatura vindos do cliente da API
+    clean.token = crypto.randomBytes(32).toString('base64url');
+    if (!['rascunho','enviado','cancelado'].includes(clean.status)) clean.status = 'rascunho';
+    delete clean.assinadoEm; delete clean.assinanteNome; delete clean.assinanteDocumento;
+    delete clean.assinaturaImagem; delete clean.assinaturaIp; delete clean.assinaturaUserAgent;
+    delete clean.aceite;
+  }
   db.prepare('INSERT INTO records(id,collection,data,created_at,updated_at) VALUES(?,?,?,?,?)')
     .run(id, collection, JSON.stringify(clean), t, t);
   audit('create:' + collection, id);
@@ -170,6 +179,15 @@ function updateRecord(collection, id, data) {
   const cur = getRecord(collection, id);
   if (!cur) return null;
   const clean = { ...data }; delete clean.id; delete clean._createdAt; delete clean._updatedAt;
+  if (collection === 'contracts') {
+    // número, token e dados da assinatura são imutáveis pela API do painel
+    clean.numero = cur.numero; clean.token = cur.token;
+    for (const k of ['assinadoEm','assinanteNome','assinanteDocumento','assinaturaImagem',
+                     'assinaturaIp','assinaturaUserAgent','aceite'])
+      if (cur[k] !== undefined) clean[k] = cur[k]; else delete clean[k];
+    if (cur.status === 'assinado') clean.status = 'assinado';
+    else if (!['rascunho','enviado','cancelado'].includes(clean.status)) clean.status = cur.status || 'rascunho';
+  }
   db.prepare('UPDATE records SET data=?, updated_at=? WHERE collection=? AND id=?')
     .run(JSON.stringify(clean), now(), collection, id);
   audit('update:' + collection, id);
@@ -291,7 +309,207 @@ function notifications() {
   for (const t of listRecords('tasks'))
     if (t.status !== 'concluida' && t.prazo && t.prazo <= soon)
       out.push({ tipo: 'tarefa', texto: `Tarefa ${t.prazo < today ? 'atrasada' : 'próxima'}: ${t.titulo}`, ref: 'tarefas' });
+  for (const c of listRecords('contracts'))
+    if (c.status === 'enviado')
+      out.push({ tipo: 'contrato', texto: `Contrato #${c.numero || ''} aguardando assinatura — ${c.clienteNome || ''}`, ref: 'contratos' });
   return out;
+}
+
+/* ---------- contratos: página pública de assinatura ---------- */
+const escHtml = (v) => String(v ?? '').replace(/[&<>"']/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const moneyBR = (v) => num(v).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+const TIPO_CONTRATO = { conserto:'conserto', socorro:'socorro mecânico', manutencao:'manutenção',
+  diagnostico:'diagnóstico', outro:'serviço automotivo' };
+function findContractByToken(token) {
+  if (!token || !/^[A-Za-z0-9_-]{32,}$/.test(token)) return null;
+  for (const r of listRecords('contracts')) {
+    if (r.token && r.token.length === token.length &&
+        crypto.timingSafeEqual(Buffer.from(r.token), Buffer.from(token))) return r;
+  }
+  return null;
+}
+function contractVehicle(c) {
+  return [c.veiculoMarca, c.veiculoModelo, c.veiculoPlaca ? 'placa ' + c.veiculoPlaca : '']
+    .filter(Boolean).join(' ') || c.veiculoNome || 'veículo informado';
+}
+function contractClauses(c, s) {
+  const tipo = TIPO_CONTRATO[c.tipo] || 'serviço automotivo';
+  const linhas = [
+    `1. OBJETO — A ${s.empresa} prestará ao(à) cliente ${c.clienteNome || ''} o serviço de ${tipo} no veículo ${contractVehicle(c)}, conforme a descrição abaixo.`,
+    `2. DESCRIÇÃO DO SERVIÇO — ${c.descricao || 'Conforme combinado entre as partes.'}`,
+    `3. VALOR E PAGAMENTO — O valor total é de ${moneyBR(c.valor)}${c.formaPagamento ? ', forma de pagamento: ' + c.formaPagamento : ''}.`,
+    c.prazo ? `4. PRAZO — ${c.prazo}.` : null,
+    c.garantia ? `5. GARANTIA — ${c.garantia}.` : null,
+    '6. ATENDIMENTO — O serviço é prestado de forma móvel (socorro 24 horas e/ou mecânica a domicílio), nas cidades atendidas: ' + s.cidades + '.',
+    c.clausulas ? '7. CONDIÇÕES ADICIONAIS — ' + c.clausulas : null,
+    c.observacoes ? 'OBSERVAÇÕES — ' + c.observacoes : null,
+    'Ao assinar digitalmente abaixo, o(a) cliente declara que leu, entendeu e concorda com este contrato, autorizando a execução do serviço descrito.'
+  ].filter(Boolean);
+  return linhas;
+}
+function sendHtml(res, status, html) {
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'" });
+  res.end(html);
+}
+function contractPage(c, { justSigned = false } = {}) {
+  const s = getSettings();
+  const assinado = c.status === 'assinado';
+  const cancelado = c.status === 'cancelado';
+  const tipo = TIPO_CONTRATO[c.tipo] || 'serviço automotivo';
+  const dataAssinatura = c.assinadoEm ? new Date(c.assinadoEm).toLocaleString('pt-BR') : '';
+  const assinaturaBloco = assinado ? `
+    <div class="signed-box">
+      <h2>✅ Contrato assinado digitalmente</h2>
+      <p><strong>Assinante:</strong> ${escHtml(c.assinanteNome || '')}
+      ${c.assinanteDocumento ? '· CPF/CNPJ: ' + escHtml(c.assinanteDocumento) : ''}<br>
+      <strong>Data e hora:</strong> ${escHtml(dataAssinatura)}</p>
+      ${c.assinaturaImagem ? `<div class="sig-view"><img alt="Assinatura do cliente" src="${c.assinaturaImagem}"></div>` : ''}
+      <p class="muted">Assinatura registrada eletronicamente com aceite do contrato.</p>
+    </div>` : cancelado ? `
+    <div class="signed-box"><h2>🚫 Contrato cancelado</h2>
+      <p>Este contrato foi cancelado e não pode ser assinado. Fale com a empresa pelo WhatsApp ${escHtml(s.whatsapp)}.</p></div>` : `
+    <form id="signForm" class="sign-box">
+      <h2>✍️ Assine aqui</h2>
+      <label>Nome completo *</label>
+      <input id="nome" required autocomplete="name" placeholder="Seu nome completo">
+      <label>CPF ou CNPJ (opcional)</label>
+      <input id="documento" inputmode="numeric" placeholder="000.000.000-00">
+      <label>Desenhe sua assinatura *</label>
+      <canvas id="pad"></canvas>
+      <button type="button" id="clear" class="btn btn-ghost">Limpar assinatura</button>
+      <label class="check"><input type="checkbox" id="aceite" required>
+        Li e concordo com este contrato e autorizo o serviço.</label>
+      <div id="erro" class="erro"></div>
+      <button class="btn btn-primary btn-block" id="btnSign">Assinar contrato</button>
+    </form>`;
+  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<title>Contrato nº ${escHtml(c.numero)} — ${escHtml(s.empresa)}</title>
+<link rel="icon" href="/logo.png"><style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#0b0b0d;color:#f5f5f7;
+  background-image:radial-gradient(900px 500px at 50% -10%,rgba(255,122,0,.28),transparent)}
+.wrap{max-width:820px;margin:0 auto;padding:22px 16px 44px}
+.head{text-align:center;margin-bottom:18px}.head img{width:120px;height:120px;object-fit:contain}
+.head h1{font-size:1.5rem;letter-spacing:.5px}.head h1 span{color:#ff7a00}
+.head p{color:#a7a7b3;margin-top:4px}
+.card{background:#1a1a20;border:1px solid #2c2c36;border-radius:16px;padding:24px;box-shadow:0 10px 30px rgba(0,0,0,.45)}
+.card h2{font-size:1.15rem;margin-bottom:12px}
+.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin:14px 0}
+.meta div{background:#21212a;border:1px solid #2c2c36;border-radius:10px;padding:10px 12px}
+.meta small{color:#a7a7b3;display:block}.meta strong{font-size:1rem}
+.clauses p{margin:12px 0;line-height:1.65;white-space:pre-wrap}
+.total{font-size:1.3rem;font-weight:800;color:#ffa53d;margin:16px 0}
+label{display:block;color:#a7a7b3;font-size:.88rem;margin:14px 0 5px}
+input{width:100%;background:#21212a;border:1px solid #2c2c36;color:#f5f5f7;border-radius:10px;padding:12px;font:inherit}
+input:focus{outline:2px solid #ff7a00;border-color:transparent}
+#pad{width:100%;height:190px;background:#fff;border-radius:12px;touch-action:none;cursor:crosshair}
+.btn{border:1px solid #2c2c36;background:#21212a;color:#f5f5f7;border-radius:10px;padding:11px 18px;
+  font:inherit;font-weight:700;cursor:pointer;margin-top:10px}
+.btn-primary{background:linear-gradient(135deg,#ff7a00,#ff5500);border:none;color:#fff;
+  box-shadow:0 6px 18px rgba(255,122,0,.35)}
+.btn-block{width:100%;padding:15px;font-size:1.05rem}
+.check{display:flex;gap:10px;align-items:flex-start;color:#f5f5f7;font-size:.95rem}
+.check input{width:auto;margin-top:3px}
+.erro{color:#ef4444;min-height:1.2em;margin-top:8px}
+.sign-box,.signed-box{margin-top:22px;border-top:1px solid #2c2c36;padding-top:18px}
+.sig-view{background:#fff;border-radius:12px;padding:10px;margin:14px 0;text-align:center}
+.sig-view img{max-width:100%;max-height:190px}
+.muted{color:#a7a7b3;font-size:.88rem;margin-top:8px}
+.banner{background:rgba(34,197,94,.15);border:1px solid rgba(34,197,94,.5);color:#4ade80;
+  border-radius:12px;padding:14px;margin-bottom:16px;font-weight:700;text-align:center}
+.foot{text-align:center;color:#a7a7b3;margin-top:18px;font-size:.88rem}
+@media print{body{background:#fff;color:#111}.card{box-shadow:none;border:none}
+  .sign-box .btn,.no-print{display:none!important}.meta div{background:#f3f3f3}
+  .clauses p,.meta strong{color:#111}.head p,.meta small{color:#555}}
+</style></head><body><div class="wrap">
+  <div class="head"><img src="/logo.png" alt="Logo">
+    <h1>${escHtml(s.empresa)}</h1>
+    <p>Socorro mecânico 24 horas · Mecânica a domicílio<br>
+    WhatsApp ${escHtml(s.whatsapp)} · ${escHtml(s.cidades)}</p></div>
+  ${justSigned ? '<div class="banner">🎉 Contrato assinado com sucesso! Obrigado pela confiança.</div>' : ''}
+  <div class="card">
+    <h2>📝 Contrato de ${escHtml(tipo)} nº ${escHtml(c.numero)}</h2>
+    <div class="meta">
+      <div><small>Cliente</small><strong>${escHtml(c.clienteNome || '—')}</strong></div>
+      <div><small>Veículo</small><strong>${escHtml(contractVehicle(c))}</strong></div>
+      <div><small>Serviço</small><strong>${escHtml(tipo)}</strong></div>
+      <div><small>Valor</small><strong>${moneyBR(c.valor)}</strong></div>
+      ${c.formaPagamento ? `<div><small>Pagamento</small><strong>${escHtml(c.formaPagamento)}</strong></div>` : ''}
+      ${c.prazo ? `<div><small>Prazo</small><strong>${escHtml(c.prazo)}</strong></div>` : ''}
+      ${c.garantia ? `<div><small>Garantia</small><strong>${escHtml(c.garantia)}</strong></div>` : ''}
+    </div>
+    <div class="clauses">${contractClauses(c, s).map(l => `<p>${escHtml(l)}</p>`).join('')}</div>
+    <p class="total">TOTAL: ${moneyBR(c.valor)}</p>
+    ${assinaturaBloco}
+    <button class="btn no-print" onclick="window.print()">🖨 Baixar / imprimir contrato</button>
+  </div>
+  <p class="foot">${escHtml(s.empresa)} · WhatsApp ${escHtml(s.whatsapp)} · ${escHtml(s.instagram || '')}<br>
+  Documento interno da empresa — não é nota fiscal.</p>
+</div>
+${assinado || cancelado ? '' : `<script>
+(function(){
+  var canvas=document.getElementById('pad'), ctx=canvas.getContext('2d'), drawing=false, drawn=false, last=null;
+  function resize(){
+    var r=canvas.getBoundingClientRect(), dpr=window.devicePixelRatio||1;
+    var img=drawn?canvas.toDataURL():null;
+    canvas.width=r.width*dpr; canvas.height=190*dpr;
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    ctx.fillStyle='#fff'; ctx.fillRect(0,0,r.width,190);
+    ctx.strokeStyle='#111'; ctx.lineWidth=2.4; ctx.lineCap='round'; ctx.lineJoin='round';
+    if(img){ var i=new Image(); i.onload=function(){ctx.drawImage(i,0,0,r.width,190);}; i.src=img; }
+  }
+  resize(); window.addEventListener('resize',resize);
+  function pos(e){ var r=canvas.getBoundingClientRect(); return {x:e.clientX-r.left,y:e.clientY-r.top}; }
+  canvas.addEventListener('pointerdown',function(e){ drawing=true; last=pos(e);
+    canvas.setPointerCapture(e.pointerId); e.preventDefault(); });
+  canvas.addEventListener('pointermove',function(e){ if(!drawing) return; var p=pos(e);
+    ctx.beginPath(); ctx.moveTo(last.x,last.y); ctx.lineTo(p.x,p.y); ctx.stroke();
+    last=p; drawn=true; e.preventDefault(); });
+  ['pointerup','pointercancel'].forEach(function(ev){
+    canvas.addEventListener(ev,function(){ drawing=false; }); });
+  document.getElementById('clear').onclick=function(){ drawn=false; resize(); };
+  document.getElementById('signForm').onsubmit=async function(e){
+    e.preventDefault();
+    var erro=document.getElementById('erro'), btn=document.getElementById('btnSign');
+    var nome=document.getElementById('nome').value.trim();
+    if(nome.length<3){ erro.textContent='Informe seu nome completo.'; return; }
+    if(!drawn){ erro.textContent='Desenhe sua assinatura no quadro branco.'; return; }
+    if(!document.getElementById('aceite').checked){
+      erro.textContent='Marque que leu e concorda com o contrato.'; return; }
+    btn.disabled=true; btn.textContent='Assinando...'; erro.textContent='';
+    try{
+      var r=await fetch(location.pathname+'/assinar',{method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({nome:nome,
+          documento:document.getElementById('documento').value.trim(),
+          assinatura:canvas.toDataURL('image/png'), aceite:true})});
+      var data=await r.json().catch(function(){return {};});
+      if(!r.ok) throw new Error(data.error||'Erro ao assinar');
+      location.href=location.pathname+'?assinado=1';
+    }catch(err){ erro.textContent=err.message; btn.disabled=false; btn.textContent='Assinar contrato'; }
+  };
+})();
+</script>`}
+${'<'}/body></html>`;
+}
+function contractNotFoundPage() {
+  const s = getSettings();
+  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>Contrato não encontrado</title>
+<style>body{font-family:system-ui,sans-serif;background:#0b0b0d;color:#f5f5f7;display:flex;
+min-height:100dvh;align-items:center;justify-content:center;padding:20px;text-align:center}
+img{width:110px;height:110px;object-fit:contain}a{color:#ffa53d}</style></head>
+<body><div><img src="/logo.png" alt="Logo"><h1>Contrato não encontrado</h1>
+<p>Este link não é válido ou expirou. Fale com a ${escHtml(s.empresa)} pelo WhatsApp
+<a href="https://wa.me/55${String(s.whatsapp).replace(/\D/g,'')}">${escHtml(s.whatsapp)}</a>.</p>
+</div></body></html>`;
 }
 
 /* ---------- rotas ---------- */
@@ -299,6 +517,46 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
   try {
+    // página pública do contrato (sem login, só com o token do link)
+    const cm = p.match(/^\/contrato\/([A-Za-z0-9_-]+)(\/assinar)?$/);
+    if (cm) {
+      const contrato = findContractByToken(cm[1]);
+      if (req.method === 'GET' && !cm[2]) {
+        if (!contrato) return sendHtml(res, 404, contractNotFoundPage());
+        return sendHtml(res, 200, contractPage(contrato,
+          { justSigned: url.searchParams.get('assinado') === '1' && contrato.status === 'assinado' }));
+      }
+      if (req.method === 'POST' && cm[2]) {
+        if (!contrato) return sendJson(res, 404, { error: 'Contrato não encontrado' });
+        if (contrato.status === 'assinado')
+          return sendJson(res, 409, { error: 'Este contrato já foi assinado' });
+        if (contrato.status === 'cancelado')
+          return sendJson(res, 409, { error: 'Este contrato foi cancelado' });
+        const body = await readBody(req);
+        const nome = String(body.nome || '').trim();
+        const assinatura = String(body.assinatura || '');
+        if (nome.length < 3) return sendJson(res, 400, { error: 'Informe o nome completo' });
+        if (body.aceite !== true)
+          return sendJson(res, 400, { error: 'É preciso concordar com o contrato' });
+        if (!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(assinatura) ||
+            assinatura.length > 2 * 1024 * 1024)
+          return sendJson(res, 400, { error: 'Assinatura inválida — desenhe novamente' });
+        const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
+          .split(',')[0].trim();
+        const updated = { ...contrato, status: 'assinado', assinadoEm: now(),
+          assinanteNome: nome,
+          assinanteDocumento: String(body.documento || '').trim().slice(0, 30),
+          assinaturaImagem: assinatura, assinaturaIp: ip,
+          assinaturaUserAgent: String(req.headers['user-agent'] || '').slice(0, 300),
+          aceite: true };
+        delete updated.id; delete updated._createdAt; delete updated._updatedAt;
+        db.prepare('UPDATE records SET data=?, updated_at=? WHERE collection=? AND id=?')
+          .run(JSON.stringify(updated), now(), 'contracts', contrato.id);
+        audit('contract:signed', contrato.id);
+        return sendJson(res, 200, { ok: true, numero: contrato.numero, assinadoEm: updated.assinadoEm });
+      }
+      return sendJson(res, 405, { error: 'Método não permitido' });
+    }
     if (!p.startsWith('/api/')) return serveStatic(req, res, p);
 
     if (p === '/api/login' && req.method === 'POST') {
