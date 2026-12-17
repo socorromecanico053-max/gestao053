@@ -10,7 +10,7 @@ const { DatabaseSync } = require('node:sqlite');
 
 const PORT = process.env.PORT || 3000;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'gestao053';
-const SESSION_SECRET = process.env.SESSION_SECRET || ('segredo-' + ADMIN_PASSWORD);
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.createHash('sha256').update('gestao053:' + ADMIN_PASSWORD).digest('hex');
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 fs.mkdirSync(DATA_DIR, { recursive: true });
