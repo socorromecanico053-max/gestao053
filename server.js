@@ -136,7 +136,7 @@ function serveStatic(req, res, urlPath) {
     return res.end(fs.readFileSync(index));
   }
   res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
-    'Cache-Control': rel === 'index.html' ? 'no-cache' : 'public, max-age=86400' });
+    'Cache-Control': (rel === 'index.html' || rel === 'app.js' || rel === 'styles.css') ? 'no-cache' : 'public, max-age=86400' });
   res.end(fs.readFileSync(file));
 }
 
