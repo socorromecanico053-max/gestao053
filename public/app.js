@@ -54,11 +54,11 @@ const F = {
   vehicle:()=>({name:'veiculoId',label:'Veículo',type:'ref',ref:'vehicles',refLabel:r=>[r.marca,r.modelo,r.placa].filter(Boolean).join(' ')}),
 };
 const STATUS_PILL = {
-  concluida:'green', concluido:'green', pago:'green', aprovado:'green', confirmado:'green', ativa:'green',
+  concluida:'green', concluido:'green', pago:'green', aprovado:'green', confirmado:'green', ativa:'green', assinado:'green',
   cancelada:'red', cancelado:'red', reprovado:'red', vencido:'red',
   pendente:'yellow', aguardando:'yellow', enviado:'yellow', parcial:'yellow', aberta:'yellow',
   em_andamento:'orange', em_atendimento:'orange', em_deslocamento:'orange', no_local:'orange',
-  recebido:'blue', elaboracao:'blue', convertido:'blue', expirado:'red', inativo:'red'
+  recebido:'blue', elaboracao:'blue', convertido:'blue', expirado:'red', inativo:'red', rascunho:'blue'
 };
 const pill = (s) => `<span class="pill ${STATUS_PILL[s]||''}">${esc(String(s||'—').replace(/_/g,' '))}</span>`;
 
@@ -272,8 +272,8 @@ function downloadCSV(name, rows) {
   a.download = name; a.click();
 }
 async function clientFile(id) {
-  const [clients, vehicles, orders, quotes, tx, appointments] = await Promise.all(
-    ['clients','vehicles','orders','quotes','transactions','appointments'].map(getCol));
+  const [clients, vehicles, orders, quotes, tx, appointments, contracts] = await Promise.all(
+    ['clients','vehicles','orders','quotes','transactions','appointments','contracts'].map(getCol));
   const c = clients.find(x=>x.id===id); if (!c) return;
   const myOrders = orders.filter(o=>o.clienteId===id), myQuotes = quotes.filter(q=>q.clienteId===id);
   const myTx = tx.filter(t=>t.clienteId===id);
@@ -289,6 +289,8 @@ async function clientFile(id) {
     ${myOrders.map(o=>`<p>OS #${o.numero} · ${fmtDate(o.dataAbertura)} · ${money(o.total)} · ${pill(o.status)}</p>`).join('')||'<p>—</p>'}
     <h4 style="margin-top:12px">Orçamentos</h4>
     ${myQuotes.map(q=>`<p>#${q.numero} · ${fmtDate(q.data)} · ${money(q.total)} · ${pill(q.status)}</p>`).join('')||'<p>—</p>'}
+    <h4 style="margin-top:12px">Contratos</h4>
+    ${contracts.filter(x=>x.clienteId===id).map(x=>`<p>Contrato #${x.numero} · ${esc(contractTipo(x))} · ${money(x.valor)} · ${pill(x.status)}</p>`).join('')||'<p>—</p>'}
     <h4 style="margin-top:12px">Pagamentos</h4>
     ${myTx.map(t=>`<p>${fmtDate(t.data)} · ${esc(t.descricao||'')} · ${money(t.valor)} · ${pill(t.status)}</p>`).join('')||'<p>—</p>'}
     <h4 style="margin-top:12px">Agendamentos</h4>
@@ -686,6 +688,110 @@ function wireQuotes() {
   };
 }
 
+/* ---------- Contratos (assinatura digital via WhatsApp) ---------- */
+const CONTRACT_FIELDS = [F.client(),F.text('clienteNome','Nome do cliente *',{required:true}),
+  F.text('clienteWhatsapp','WhatsApp do cliente *',{required:true}),
+  F.text('clienteDocumento','CPF/CNPJ do cliente'),F.vehicle(),
+  F.text('veiculoMarca','Marca do veículo'),F.text('veiculoModelo','Modelo do veículo'),
+  F.text('veiculoPlaca','Placa'),
+  F.sel('tipo','Tipo de contrato',['conserto','socorro','manutencao','diagnostico','outro']),
+  F.area('descricao','Descrição do serviço *'),
+  F.num('valor','Valor total (R$)'),
+  F.sel('formaPagamento','Forma de pagamento',['Pix','Dinheiro','Cartão de crédito','Cartão de débito','Transferência','A prazo']),
+  F.text('prazo','Prazo'),F.text('garantia','Garantia'),
+  F.area('clausulas','Cláusulas / condições adicionais'),F.area('observacoes','Observações'),
+  F.sel('status','Status',['rascunho','enviado','cancelado'])];
+MODULES.contratos = { title:'Contratos', icon:'📝', col:'contracts', fields:CONTRACT_FIELDS,
+  defaults:()=>({status:'rascunho',tipo:'conserto',garantia:settings.garantiaPadrao||''}),
+  beforeSave:(r)=>{
+    // completa dados a partir do cliente/veículo cadastrados, se os campos estiverem vazios
+    const c=(cache.clients||[]).find(x=>x.id===r.clienteId);
+    if (c) { r.clienteNome=r.clienteNome||c.nome||'';
+      r.clienteWhatsapp=r.clienteWhatsapp||c.whatsapp||c.telefone||'';
+      r.clienteDocumento=r.clienteDocumento||c.documento||''; }
+    const v=(cache.vehicles||[]).find(x=>x.id===r.veiculoId);
+    if (v) { r.veiculoMarca=r.veiculoMarca||v.marca||''; r.veiculoModelo=r.veiculoModelo||v.modelo||'';
+      r.veiculoPlaca=r.veiculoPlaca||v.placa||''; }
+    r.veiculoNome=[r.veiculoMarca,r.veiculoModelo,r.veiculoPlaca].filter(Boolean).join(' ');
+    return r; } };
+const contractLink = (r) => location.origin + '/contrato/' + r.token;
+const contractTipo = (r) => ({conserto:'conserto',socorro:'socorro mecânico',manutencao:'manutenção',
+  diagnostico:'diagnóstico',outro:'serviço automotivo'}[r.tipo] || 'serviço automotivo');
+async function contractsView() {
+  const [rows] = await Promise.all([load('contracts'), load('clients'), load('vehicles')]);
+  const list = rows.slice().sort((a,b)=>(b.numero||0)-(a.numero||0));
+  return `<div class="toolbar"><input id="filter" type="search" placeholder="Filtrar contrato, cliente, placa...">
+    <div class="spacer"></div><button class="btn" id="btnCSV">Exportar CSV</button>
+    <button class="btn btn-primary" id="btnNew">+ Novo contrato</button></div>
+  <p style="color:var(--muted);margin-bottom:14px">Crie o contrato, toque em <strong>Enviar pelo WhatsApp</strong>:
+    abre a conversa do cliente com a mensagem pronta e o link para ele ler e assinar digitalmente.</p>
+  <div class="table-wrap"><table><thead><tr><th>Contrato</th><th>Cliente / Veículo</th><th>Tipo</th>
+    <th>Valor</th><th>Status</th><th>Assinatura</th><th>Ações</th></tr></thead><tbody id="tbody">
+    ${list.map(r=>`<tr data-search="${esc(JSON.stringify(r).toLowerCase())}">
+      <td>#${r.numero||''}<br><small>${fmtDate(r._createdAt)}</small></td>
+      <td>${esc(r.clienteNome||'—')}<br><small>${esc(r.veiculoNome||'')} · ${esc(r.clienteWhatsapp||'')}</small></td>
+      <td>${esc(contractTipo(r))}</td><td>${money(r.valor)}</td><td>${pill(r.status)}</td>
+      <td>${r.status==='assinado'?esc(r.assinanteNome||'')+'<br><small>'+fmtDateTime(r.assinadoEm)+'</small>':'—'}</td>
+      <td style="white-space:nowrap">
+        ${!['assinado','cancelado'].includes(r.status)?`<button class="btn btn-sm btn-primary" data-send="${r.id}">📲 Enviar pelo WhatsApp</button>`:''}
+        <button class="btn btn-sm" data-copy="${r.id}">Copiar link</button>
+        <button class="btn btn-sm" data-view="${r.id}">Ver</button>
+        <button class="btn btn-sm" data-print="${r.id}">🖨 Imprimir</button>
+        ${r.status!=='assinado'?`<button class="btn btn-sm" data-edit="${r.id}">Editar</button>`:''}
+        <button class="btn btn-sm btn-danger" data-del="${r.id}">Excluir</button></td></tr>`).join('')
+      || '<tr><td colspan="7" class="empty">Nenhum contrato ainda. Crie o primeiro!</td></tr>'}
+  </tbody></table></div>
+  <script>
+    document.getElementById('btnNew').onclick=()=>window.__new();
+    document.getElementById('btnCSV').onclick=()=>window.__csv();
+    document.getElementById('filter').oninput=e=>{const q=e.target.value.toLowerCase();
+      document.querySelectorAll('#tbody tr').forEach(tr=>tr.style.display=!q||tr.dataset.search.includes(q)?'':'none');};
+    document.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>window.__edit(b.dataset.edit));
+    document.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>window.__del(b.dataset.del));
+    document.querySelectorAll('[data-send]').forEach(b=>b.onclick=()=>window.__sendContract(b.dataset.send));
+    document.querySelectorAll('[data-copy]').forEach(b=>b.onclick=()=>window.__copyContract(b.dataset.copy));
+    document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>window.__viewContract(b.dataset.view));
+    document.querySelectorAll('[data-print]').forEach(b=>b.onclick=()=>window.__printContract(b.dataset.print));
+  <\/script>`;
+}
+function wireContracts() {
+  wireGeneric('contratos');
+  const find = async (id) => (await getCol('contracts')).find(r=>r.id===id);
+  window.__sendContract = async (id) => {
+    const r = await find(id); if (!r) return;
+    const numero = digits(r.clienteWhatsapp);
+    if (!numero) return toast('Cadastre o WhatsApp do cliente no contrato');
+    const win = window.open('', '_blank');
+    const veiculo = [r.veiculoMarca, r.veiculoModelo, r.veiculoPlaca ? 'placa '+r.veiculoPlaca : '']
+      .filter(Boolean).join(' ') || r.veiculoNome || 'seu veículo';
+    const msg = `Olá, ${r.clienteNome||''}! 🎉 Parabéns, seu contrato de ${contractTipo(r)} ` +
+      `do veículo ${veiculo} está pronto!\n\n` +
+      `📝 Contrato nº ${r.numero} — ${settings.empresa}\n` +
+      `💰 Valor: ${money(r.valor)}${r.formaPagamento ? ' ('+r.formaPagamento+')' : ''}\n\n` +
+      `Leia o contrato e assine digitalmente pelo link abaixo:\n${contractLink(r)}\n\n` +
+      `Qualquer dúvida, é só chamar aqui. Obrigado pela confiança! 🔧\n— ${settings.empresa}`;
+    const destino = 'https://wa.me/' + (numero.startsWith('55') ? numero : '55'+numero) +
+      '?text=' + encodeURIComponent(msg);
+    try {
+      if (r.status !== 'enviado')
+        await update('contracts', r.id, { ...r, status:'enviado', enviadoEm:new Date().toISOString() });
+      if (win) win.location.href = destino; else window.open(destino, '_blank');
+      toast('Contrato marcado como enviado ✔'); render();
+    } catch (e) { if (win) win.close(); toast(e.message); }
+  };
+  window.__copyContract = async (id) => {
+    const r = await find(id); if (!r) return;
+    try { await navigator.clipboard.writeText(contractLink(r)); toast('Link do contrato copiado ✔'); }
+    catch { prompt('Copie o link do contrato:', contractLink(r)); }
+  };
+  window.__viewContract = async (id) => { const r = await find(id); if (r) window.open(contractLink(r), '_blank'); };
+  window.__printContract = async (id) => {
+    const r = await find(id); if (!r) return;
+    const win = window.open(contractLink(r), '_blank');
+    if (win) win.addEventListener('load', () => setTimeout(() => win.print(), 400));
+  };
+}
+
 /* ---------- Socorros ---------- */
 const RESCUE_STATUS = ['recebido','aguardando_confirmacao','confirmado','em_deslocamento','no_local','em_atendimento','concluido','cancelado'];
 const RESCUE_FIELDS = [F.client(),F.vehicle(),F.text('clienteNomeManual','Nome (se não cadastrado)'),
@@ -978,7 +1084,7 @@ async function reportsView() {
   <div class="card" style="margin-top:14px"><h3>Exportar dados (CSV — abre no Excel)</h3>
     <div style="display:flex;flex-wrap:wrap;gap:8px">
       ${[['orders','Ordens de serviço'],['quotes','Orçamentos'],['transactions','Financeiro'],['clients','Clientes'],
-         ['vehicles','Veículos'],['rescues','Socorros'],['stock','Estoque'],['trips','Deslocamentos']]
+         ['vehicles','Veículos'],['rescues','Socorros'],['contracts','Contratos'],['stock','Estoque'],['trips','Deslocamentos']]
         .map(([c,l])=>`<button class="btn btn-sm" data-csv="${c}">${l}</button>`).join('')}
     </div></div>
   <div class="card" style="margin-top:14px"><h3>Fechamento do dia / mês</h3>
@@ -1057,7 +1163,7 @@ function printDocument(kind, r) {
   window.scrollTo(0,0);
 }
 async function documentsView() {
-  const [orders, quotes] = await Promise.all(['orders','quotes'].map(getCol));
+  const [orders, quotes, contracts] = await Promise.all(['orders','quotes','contracts'].map(getCol));
   return `<div class="grid grid-2">
     <div class="card"><h3>🧾 Ordens de serviço</h3>
       ${orders.slice().reverse().map(o=>`<p style="padding:6px 0;border-bottom:1px solid var(--border)">
@@ -1068,12 +1174,17 @@ async function documentsView() {
         #${q.numero} · ${esc(q.clienteNome||'')} · ${money(q.total)}
         <button class="btn btn-sm" data-doc-quote="${q.id}">Abrir / imprimir</button></p>`).join('')||'<p class="empty">Nenhum orçamento.</p>'}</div>
   </div>
+  <div class="card" style="margin-top:14px"><h3>📝 Contratos</h3>
+    ${contracts.slice().reverse().map(c=>`<p style="padding:6px 0;border-bottom:1px solid var(--border)">
+      Contrato #${c.numero} · ${esc(c.clienteNome||'')} · ${money(c.valor)} · ${pill(c.status)}
+      <button class="btn btn-sm" data-doc-contract="${c.id}">Abrir / imprimir</button></p>`).join('')||'<p class="empty">Nenhum contrato.</p>'}</div>
   <div class="card" style="margin-top:14px"><h3>Modelos</h3>
     <p>Recibos, termos de garantia, autorização de serviço e checklists podem ser gerados a partir de uma OS
     (botão Imprimir) — o documento sai com a logo e os dados da empresa, pronto para salvar em PDF ou compartilhar.</p></div>
   <script>
     document.querySelectorAll('[data-doc-os]').forEach(b=>b.onclick=()=>window.__printOrder(b.dataset.docOs));
     document.querySelectorAll('[data-doc-quote]').forEach(b=>b.onclick=()=>window.__printQuote(b.dataset.docQuote));
+    document.querySelectorAll('[data-doc-contract]').forEach(b=>b.onclick=()=>window.__printContract(b.dataset.docContract));
   <\/script>`;
 }
 
@@ -1145,7 +1256,8 @@ function wireSettings() {
 /* ---------- navegação ---------- */
 const MENU = [
   ['dashboard','📊','Dashboard'], ['agenda','📅','Agenda'], ['socorros','🚨','Socorros'],
-  ['ordens','🧾','Ordens de Serviço'], ['orcamentos','📋','Orçamentos'], ['clientes','👥','Clientes'],
+  ['ordens','🧾','Ordens de Serviço'], ['orcamentos','📋','Orçamentos'], ['contratos','📝','Contratos'],
+  ['clientes','👥','Clientes'],
   ['veiculos','🚗','Veículos'], ['historico','🕘','Histórico'], ['financeiro','💰','Financeiro'],
   ['receber','📥','Contas a Receber'], ['pagar','📤','Contas a Pagar'], ['estoque','📦','Estoque'],
   ['ferramentas','🧰','Ferramentas'], ['fornecedores','🏭','Fornecedores'],
@@ -1171,6 +1283,7 @@ async function render() {
       case 'socorros': html = await rescuesView(); wireRescues(); break;
       case 'ordens': html = await ordersView(); wireOrders(); break;
       case 'orcamentos': html = await quotesView(); wireQuotes(); break;
+      case 'contratos': html = await contractsView(); wireContracts(); break;
       case 'historico': html = await historyView(); break;
       case 'financeiro': html = await financeView(); wireFinance(); break;
       case 'receber': html = await financeView('receita'); wireFinance(); break;
@@ -1178,7 +1291,7 @@ async function render() {
       case 'tarefas': html = await tasksView(); wireTasks(); break;
       case 'metas': html = await goalsView(); wireGeneric('metas'); break;
       case 'relatorios': html = await reportsView(); wireReports(); break;
-      case 'documentos': html = await documentsView(); wireOrders(); wireQuotes(); break;
+      case 'documentos': html = await documentsView(); wireOrders(); wireQuotes(); wireContracts(); break;
       case 'notificacoes': html = await notificationsView(); break;
       case 'configuracoes': html = await settingsView(); wireSettings(); break;
       default:
@@ -1250,7 +1363,7 @@ $('#globalSearch').addEventListener('input', (e) => {
   if (q.length < 2) { box.classList.add('hidden'); return; }
   searchTimer = setTimeout(async () => {
     const results = await api('/api/search?q=' + encodeURIComponent(q));
-    const viewOf = {clients:'clientes',vehicles:'veiculos',orders:'ordens',quotes:'orcamentos',
+    const viewOf = {clients:'clientes',vehicles:'veiculos',orders:'ordens',quotes:'orcamentos',contracts:'contratos',
       rescues:'socorros',appointments:'agenda',transactions:'financeiro',stock:'estoque',
       tools:'ferramentas',suppliers:'fornecedores',trips:'deslocamentos',services:'catalogo',
       tasks:'tarefas',goals:'metas'};
