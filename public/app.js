@@ -14,7 +14,7 @@ let cache = {};           // coleção -> registros
 let currentView = 'dashboard';
 
 async function api(path, opts={}) {
-  const r = await fetch(path, { headers:{'Content-Type':'application/json'}, ...opts,
+  const r = await fetch(path, { headers:{'Content-Type':'application/json', ...(localStorage.getItem('g053token')?{Authorization:'Bearer '+localStorage.getItem('g053token')}:{})}, ...opts,
     body: opts.body ? JSON.stringify(opts.body) : undefined });
   if (r.status === 401) { showLogin(); throw new Error('Sessão expirada'); }
   const data = await r.json().catch(() => ({}));
@@ -1331,12 +1331,12 @@ async function showApp() {
 $('#loginForm').onsubmit = async (e) => {
   e.preventDefault();
   try {
-    await api('/api/login', { method:'POST', body:{ password: $('#loginPassword').value } });
+    const r = await api('/api/login', { method:'POST', body:{ password: $('#loginPassword').value } }); if (r.token) localStorage.setItem('g053token', r.token);
     $('#loginError').textContent = '';
     showApp();
   } catch (err) { $('#loginError').textContent = err.message; }
 };
-$('#btnLogout').onclick = async () => { await api('/api/logout', {method:'POST'}); showLogin(); };
+$('#btnLogout').onclick = async () => { await api('/api/logout', {method:'POST'}); localStorage.removeItem('g053token'); showLogin(); };
 $('#btnNovoSocorro').onclick = () => { location.hash = '#socorros';
   setTimeout(() => window.__newRescue && window.__newRescue(), 350); };
 $('#btnNotifications').onclick = () => { location.hash = '#notificacoes'; };
